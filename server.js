@@ -23,7 +23,15 @@ const types = {
 };
 
 const server = http.createServer((req, res) => {
-  let urlPath = decodeURIComponent((req.url || "/").split("?")[0]);
+  try {
+  let urlPath;
+  try {
+    urlPath = decodeURIComponent((req.url || "/").split("?")[0]);
+    if (urlPath.includes("\0")) throw new Error("Invalid path");
+  } catch {
+    res.writeHead(400, {"Content-Type":"text/plain; charset=utf-8", "Cache-Control":"no-store"});
+    return res.end("Bad request");
+  }
   if (urlPath === "/") urlPath = "/index.html";
 
   const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY;
@@ -406,9 +414,27 @@ const server = http.createServer((req, res) => {
     "Content-Type": types[ext] || "application/octet-stream",
     "Cache-Control": ext === ".html" || ext === ".js" || ext === ".css" ? "no-cache, no-store, must-revalidate" : "public, max-age=86400"
   });
-  fs.createReadStream(finalPath).pipe(res);
+  const stream = fs.createReadStream(finalPath);
+  stream.on("error", err => {
+    console.error("[core] File stream failed:", err.message);
+    if (!res.headersSent) { res.writeHead(500); res.end("Internal server error"); }
+    else res.destroy();
+  });
+  res.on("close", () => stream.destroy());
+  stream.pipe(res);
+  } catch (err) {
+    console.error("[core] Request failed:", err.message);
+    if (res.destroyed) return;
+    if (res.headersSent) return res.destroy();
+    res.writeHead(500, {"Content-Type":"text/plain; charset=utf-8", "Cache-Control":"no-store"});
+    res.end("Internal server error");
+  }
 });
 
+server.on("error", err => {
+  console.error("[core] Server error:", err.message);
+  process.exit(1);
+});
 server.listen(port, "0.0.0.0", () => {
   console.log("GlobalTools running on port " + port);
 });
