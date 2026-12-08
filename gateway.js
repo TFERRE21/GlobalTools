@@ -7,7 +7,8 @@ const { spawn } = require("child_process");
 
 const ROOT = __dirname;
 const PORT = Number(process.env.PORT || 3000);
-const CORE_PORT = Number(process.env.CORE_PORT || (PORT === 3000 ? 3001 : PORT + 1));
+const requestedCorePort = Number(process.env.CORE_PORT || (PORT === 3000 ? 3001 : 3000));
+const CORE_PORT = Number.isInteger(requestedCorePort) && requestedCorePort > 0 && requestedCorePort <= 65535 && requestedCorePort !== PORT ? requestedCorePort : (PORT === 3001 ? 3000 : 3001);
 const PUBLIC_SITE_URL = "https://oolivo.com.br";
 const APP_DATA_DIR = path.join(ROOT, "data");
 let DATA_DIR = process.env.GLOBALTOOLS_DATA_DIR || process.env.DATA_DIR || "/var/lib/globaltools";
@@ -384,11 +385,37 @@ function proxy(req, res) {
     hostname: "127.0.0.1", port: CORE_PORT, method: req.method,
     path: req.url, headers: { ...req.headers, host: "127.0.0.1:" + CORE_PORT }
   }, rr => {
+    if (res.destroyed) return rr.destroy();
     res.writeHead(rr.statusCode || 502, rr.headers);
+    rr.on("error", err => {
+      console.error("[gateway] Core response failed:", err.message);
+      res.destroy();
+    });
     rr.pipe(res);
   });
-  r.on("error", () => json(res, 502, { ok: false, error: "Serviço temporariamente indisponível." }));
+  r.setTimeout(60000, () => r.destroy(new Error("Core request timed out")));
+  r.on("error", err => {
+    if (res.destroyed || res.writableEnded) return;
+    console.error("[gateway] Core unavailable:", err.message);
+    if (res.headersSent) return res.destroy();
+    res.setHeader("Retry-After", "5");
+    return json(res, 503, { ok: false, error: "Serviço temporariamente indisponível." });
+  });
+  req.on("aborted", () => r.destroy());
+  res.on("close", () => { if (!res.writableEnded) r.destroy(); });
   req.pipe(r);
+}
+function health(res) {
+  const probe = http.request({hostname: "127.0.0.1", port: CORE_PORT, method: "HEAD", path: "/"}, upstream => {
+    upstream.resume();
+    const ok = upstream.statusCode === 200;
+    if (!res.destroyed && !res.writableEnded) json(res, ok ? 200 : 503, {ok, gateway: true, core: ok});
+  });
+  probe.setTimeout(3000, () => probe.destroy(new Error("Health probe timed out")));
+  probe.on("error", () => {
+    if (!res.destroyed && !res.writableEnded) json(res, 503, {ok:false, gateway:true, core:false});
+  });
+  probe.end();
 }
 function sendFile(res, file, downloadName) {
   if (!fs.existsSync(file)) return json(res, 404, { ok: false, error: "Arquivo não encontrado." });
@@ -410,17 +437,40 @@ if (seoWorker) {
   seoWorker.on("exit", (code, signal) => console.warn("[seo-worker] Process exited", code, signal));
 }
 
-const core = spawn(process.execPath, [path.join(ROOT, "server.js")], {
-  env: { ...process.env, PORT: String(CORE_PORT) },
-  stdio: "inherit"
-});
-core.on("exit", code => { if (code && code !== 0) console.error("Core server exited:", code); });
+let core = null;
+let coreRestart = null;
+let stopping = false;
+let coreFailures = 0;
+function startCore() {
+  if (stopping || core) return;
+  const started = Date.now();
+  const child = spawn(process.execPath, [path.join(ROOT, "server.js")], {
+    cwd: ROOT,
+    env: { ...process.env, PORT: String(CORE_PORT) },
+    stdio: "inherit"
+  });
+  core = child;
+  child.on("error", err => console.error("[core] Failed to launch:", err.message));
+  child.once("close", (code, signal) => {
+    if (core === child) core = null;
+    if (stopping) return;
+    coreFailures = Date.now() - started >= 60000 ? 0 : Math.min(coreFailures + 1, 5);
+    const delay = Math.min(30000, 1000 * 2 ** coreFailures);
+    console.warn("[core] Server stopped", {code, signal, restartInMs:delay});
+    coreRestart = setTimeout(() => { coreRestart = null; startCore(); }, delay);
+  });
+  console.log("[core] Starting web server on port", CORE_PORT);
+}
 
 ensureData();
+startCore();
 
 const gateway = http.createServer(async (req, res) => {
-  const url = new URL(req.url || "/", "http://localhost");
   try {
+    let url;
+    try { url = new URL(req.url || "/", "http://localhost"); }
+    catch { return json(res, 400, {ok:false, error:"Requisição inválida."}); }
+    if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/healthz") return health(res);
     if (req.method === "GET" && url.pathname === "/api/me") {
       const u = userFromRequest(req);
       return json(res, 200, { ok: true, authenticated: !!u, user: u ? publicUser(u) : null });
@@ -653,10 +703,24 @@ const gateway = http.createServer(async (req, res) => {
     return proxy(req, res);
   } catch (e) {
     console.error(e);
+    if (res.destroyed || res.writableEnded) return;
+    if (res.headersSent) return res.destroy();
     return json(res, 500, { ok: false, error: "Erro interno." });
   }
 });
 
+function shutdown(code = 0) {
+  if (stopping) return;
+  stopping = true;
+  if (coreRestart) clearTimeout(coreRestart);
+  if (core) core.kill("SIGTERM");
+  if (seoWorker) seoWorker.kill("SIGTERM");
+  process.exit(code);
+}
+gateway.on("error", err => {
+  console.error("[gateway] Listen failed:", err.message);
+  shutdown(1);
+});
 gateway.listen(PORT, "0.0.0.0", () => console.log("GlobalTools gateway running on port " + PORT + " (core " + CORE_PORT + ")"));
-process.on("SIGTERM", () => { core.kill("SIGTERM"); if (seoWorker) seoWorker.kill("SIGTERM"); process.exit(0); });
-process.on("SIGINT", () => { core.kill("SIGINT"); if (seoWorker) seoWorker.kill("SIGINT"); process.exit(0); });
+process.on("SIGTERM", () => shutdown());
+process.on("SIGINT", () => shutdown());
